@@ -2,8 +2,8 @@
 
 START_MODULE_CONTRACT
 PURPOSE: Prove R-COMPARE-CONDITIONAL-PRICE.ozon-card: every Ozon tile is conditional-only, the card of the
-         cheapest tile worth it is read once within the source's timeout, and that offer ranks by the card's
-         everyday price; a failed, slow or priceless card leaves every tile unranked and says why.
+         cheapest eligible tile is tried first, and the next is tried after duty or a missing everyday price
+         while Ozon's budget allows it. The first verified everyday price ranks its offer.
 SCOPE: The pure candidate rule and the compare Ozon adapter through stubbed ozon_search/ozon_card.
 DEPENDS: compare_connector.decide/server; ozon_connector.models_output; pytest.
 LINKS: M-COMPARE; M-COMPARE-DECIDE; R-COMPARE-CONDITIONAL-PRICE; audit cycle 1 finding F-C1 (2026-11-17).
@@ -145,7 +145,7 @@ async def test_a_slow_card_never_costs_the_search_results(monkeypatch):
         return OzonCardResponse(price=68093.0)
 
     _stub(monkeypatch, card)
-    monkeypatch.setattr(server, "SOURCE_TIMEOUT_S", 1.5)
+    monkeypatch.setattr(server, "OZON_SOURCE_TIMEOUT_S", 1.5)
     monkeypatch.setattr(server, "OZON_CARD_MARGIN_S", 0.5)
     monkeypatch.setattr(server, "OZON_CARD_MIN_S", 0.2)
 
@@ -163,10 +163,33 @@ async def test_no_card_read_starts_when_the_source_timeout_is_nearly_spent(monke
         return OzonCardResponse(price=68093.0)
 
     asked = _stub(monkeypatch, card)
-    monkeypatch.setattr(server, "SOURCE_TIMEOUT_S", 4.0)
+    monkeypatch.setattr(server, "OZON_SOURCE_TIMEOUT_S", 4.0)
 
     result = await server.compare_prices("iphone 16 128gb", sources=["ozon"])
 
     assert asked == []
     assert result.cheapest is None
     assert any("ozon_card_unread" in w and "nearly spent" in w for w in result.warnings)
+
+
+@pytest.mark.req("R-COMPARE-CONDITIONAL-PRICE", "R-COMPARE-CONDITIONAL-PRICE.ozon-card")
+@pytest.mark.parametrize("first_price, duty", [(68070.0, 8167.0), (None, None)])
+async def test_ozon_uses_the_remaining_source_budget_after_a_rejected_card(monkeypatch, first_price, duty):
+    async def card(sku: str) -> OzonCardResponse:
+        if sku == AUDIT_SKU:
+            return OzonCardResponse(price=first_price, card_price=64532.0, customs_duty_rub=duty)
+        return OzonCardResponse(price=70000.0, card_price=65990.0)
+
+    asked = _stub(monkeypatch, card)
+    # The search took 31 s and the first card took another 35 s. The fallback
+    # needs Ozon's own budget, since the general comparison budget is 45 s.
+    timestamps = iter([0.0, 31.0, 66.0])
+    monkeypatch.setattr(server, "time", SimpleNamespace(monotonic=lambda: next(timestamps)))
+    offers = await server._search_ozon("iphone 16 128gb", 3)
+
+    assert asked == [AUDIT_SKU, "333"]
+    prices = {offer.product_id: offer.price_rub for offer in offers}
+    assert prices[AUDIT_SKU] is None
+    assert prices["333"] == 70000.0
+    expected_warning = "customs_duty:" if duty is not None else "no everyday price"
+    assert any(expected_warning in warning for warning in offers.warnings)

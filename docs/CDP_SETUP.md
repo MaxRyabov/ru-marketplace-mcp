@@ -226,8 +226,10 @@ load-event/main-document-status behavior; changing the budget does not make a
 20-second default unless `CHROME_NAV_TIMEOUT_MS` is set.
 
 These are navigation limits, not end-to-end tool limits. CDP attachment, settling,
-extraction and teardown have separate bounds. `compare_prices` still applies
-`COMPARE_SOURCE_TIMEOUT` (45 seconds by default) to the whole source call, and
+extraction and teardown have separate bounds. `compare_prices` applies
+`COMPARE_SOURCE_TIMEOUT` (45 seconds by default) to each source. Ozon uses
+`COMPARE_OZON_SOURCE_TIMEOUT` (100 seconds by default) for its search and
+subsequent card reads together. Keep the MCP client timeout above that budget.
 AliExpress selfchecks keep their 90-second outer limit. A larger navigation setting
 does not override those ceilings. If a normal page needs more time, increase the
 appropriate budgets rather than blocking the site's anti-bot resources.

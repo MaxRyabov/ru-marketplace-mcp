@@ -41,7 +41,7 @@ NEVER write to stdout in a stdio MCP server — it corrupts JSON-RPC.
 # _available_sources: Apply selection before defensive imports; report unavailable connectors.
 # _require_selected: Reject explicit search/card sources disabled by the operator.
 # adapt.py: OfferBatch and the number/stock/card-id helpers the adapters share (moved out of this file).
-# _read_ozon_card/_search_ozon: Ozon tiles are conditional; one card read ranks the cheapest by its everyday price.
+# _read_ozon_card/_search_ozon: Try Ozon cards until an everyday price qualifies or the budget runs out.
 # _run_source: Bound each source query; report native price counts and structured partial failures.
 # _call_card_tool: Dispatch validated source-native card arguments.
 # compare_prices: Validate the query, gather the sources and hand the results to the decision module.
@@ -142,6 +142,8 @@ def _parse_source_timeout(raw: str | None, default: float = 45.0) -> float:
 # Per-source ceiling. Yandex pages are ~2 MB and WB search occasionally stalls, so
 # a slow source must not hold the whole comparison hostage.
 SOURCE_TIMEOUT_S = _parse_source_timeout(os.environ.get("COMPARE_SOURCE_TIMEOUT"))
+# Ozon comparison may read multiple cards after a slow browser-backed search.
+OZON_SOURCE_TIMEOUT_S = _parse_source_timeout(os.environ.get("COMPARE_OZON_SOURCE_TIMEOUT"), 100.0)
 
 _MAX_TMALL_IDS = 512
 _RECENT_TMALL_IDS: OrderedDict[str, None] = OrderedDict()
@@ -304,11 +306,10 @@ async def _search_yandex(query: str, limit: int) -> list[MarketOffer]:
     return batch
 
 
-# Seconds kept back from the source's ceiling for the card read of the cheapest
-# Ozon tile, and the least time worth starting that read with: a slow card must
-# not cost the search results already in hand (R-COMPARE-CONDITIONAL-PRICE.ozon-card).
-OZON_CARD_MARGIN_S = 3.0
+# Leave room to cancel a slow Ozon card read without losing the search tiles.
+OZON_CARD_MARGIN_S = 8.0
 OZON_CARD_MIN_S = 5.0
+OZON_NO_EVERYDAY_PRICE = "the card shows no everyday price"
 _IN_STOCK_ONLY: ContextVar[bool] = ContextVar("compare_in_stock_only", default=False)
 
 
@@ -319,7 +320,7 @@ async def _read_ozon_card(server: Any, sku: str, seconds: float) -> tuple[float 
     the reason starts with "customs_duty:" and names the payment and the estimated total.
     """
     if seconds < OZON_CARD_MIN_S:
-        return None, None, None, f"the {SOURCE_TIMEOUT_S:.0f}s source timeout is nearly spent"
+        return None, None, None, f"the {OZON_SOURCE_TIMEOUT_S:.0f}s Ozon source timeout is nearly spent"
     try:
         card = await asyncio.wait_for(server.ozon_card(sku_or_path=sku), timeout=seconds)
     except TimeoutError:
@@ -331,7 +332,7 @@ async def _read_ozon_card(server: Any, sku: str, seconds: float) -> tuple[float 
     card_in_stock = avail if isinstance(avail, bool) else None
     everyday = _as_price(getattr(card, "price", None))
     if everyday is None:
-        return None, None, card_in_stock, "the card shows no everyday price"
+        return None, None, card_in_stock, OZON_NO_EVERYDAY_PRICE
     duty = _as_price(getattr(card, "customs_duty_rub", None))
     if duty is not None or any(str(w).startswith("customs_duty:") for w in getattr(card.meta, "warnings", None) or []):
         return None, None, card_in_stock, customs_duty_note(sku, everyday, duty)
@@ -339,19 +340,7 @@ async def _read_ozon_card(server: Any, sku: str, seconds: float) -> tuple[float 
 
 
 async def _search_ozon(query: str, limit: int, *, in_stock_only: bool | None = None) -> list[MarketOffer]:
-    """Adapt ``ozon_search`` results.
-
-    This adapter was previously written blind — Ozon refuses datacenter IPs — and
-    it guessed wrong: it read fields ``OzonSearchItemOut`` does not declare, and
-    every one silently resolved to ``None``. Reading typed attributes makes that a type failure.
-
-    R-COMPARE-CONDITIONAL-PRICE.ozon-card: an Ozon search tile quotes the Ozon
-    Card price whatever its style (a CARD_PRICE badge, and a plain tile measured
-    at the card's card_price in audit cycle 1, 2026-11-17), so every tile is
-    conditional-only. The card of the cheapest tile worth it is read for its
-    everyday price, within what is left of the source's timeout, and that offer
-    ranks by it; when the read fails, every tile stays unranked and says why.
-    """
+    """Rank the first eligible Ozon card with a verified everyday price."""
     started = time.monotonic()
     server = SOURCES["ozon"]
     response = await server.ozon_search(query=query)
@@ -359,19 +348,34 @@ async def _search_ozon(query: str, limit: int, *, in_stock_only: bool | None = N
     tiles = [
         (item, str(item.sku or ""), _as_price(item.price)) for item in (getattr(response, "items", None) or [])[:limit]
     ]
-    sku = pick_card_candidate(
-        query,
-        ((tile_sku, item.title or "", price, _stock_from_label(item.stock)) for item, tile_sku, price in tiles),
-        in_stock_only=_IN_STOCK_ONLY.get() if in_stock_only is None else in_stock_only,
-    )
-    everyday, card_price, card_in_stock, problem = None, None, None, ""
-    if sku is not None:
-        seconds = SOURCE_TIMEOUT_S - (time.monotonic() - started) - OZON_CARD_MARGIN_S
+    stock_required = _IN_STOCK_ONLY.get() if in_stock_only is None else in_stock_only
+    candidates = [(tile_sku, item.title or "", price, _stock_from_label(item.stock)) for item, tile_sku, price in tiles]
+    ranked_sku = None
+    everyday, card_price = None, None
+    card_stock: dict[str, bool] = {}
+    card_warnings: list[str] = []
+    while candidates:
+        sku = pick_card_candidate(query, candidates, in_stock_only=stock_required)
+        if sku is None:
+            break
+        seconds = OZON_SOURCE_TIMEOUT_S - (time.monotonic() - started) - OZON_CARD_MARGIN_S
         everyday, card_price, card_in_stock, problem = await _read_ozon_card(server, sku, seconds)
+        if card_in_stock is not None:
+            card_stock[sku] = card_in_stock
+        if not problem:
+            ranked_sku = sku
+            break
+        if problem.startswith("customs_duty:"):
+            card_warnings.append(problem)
+        else:
+            card_warnings.append(f"ozon_card_unread: ozon/{sku}: {problem}; offer not ranked")
+        if not (problem.startswith("customs_duty:") or problem == OZON_NO_EVERYDAY_PRICE):
+            break
+        candidates = [candidate for candidate in candidates if candidate[0] != sku]
     card_applied = False
     for item, tile_sku, price in tiles:
         # One card ranks one tile, even when Ozon lists the same sku twice.
-        verified_tile = tile_sku == sku and not card_applied
+        verified_tile = tile_sku == ranked_sku and not card_applied
         if verified_tile:
             card_applied = True
         ranked = everyday is not None and verified_tile
@@ -395,19 +399,14 @@ async def _search_ozon(query: str, limit: int, *, in_stock_only: bool | None = N
                 price_kind=None if ranked or price is None else "card",
                 rating=R.coerce_rating(item.rating),
                 rating_count=_as_count(item.rating_count),
-                in_stock=card_in_stock if (verified_tile and card_in_stock is not None) else tile_stock,
+                in_stock=card_stock.get(tile_sku, tile_stock),
                 url=item.url or "",
                 image_url=getattr(item, "image_url", ""),
             )
         )
         if decision.note:
             batch.warnings.append(decision.note)
-    if problem:
-        batch.warnings.append(
-            problem
-            if problem.startswith("customs_duty:")
-            else f"ozon_card_unread: ozon/{sku}: {problem}; Ozon tiles quote the Ozon Card price, so none is ranked"
-        )
+    batch.warnings.extend(card_warnings)
     return batch
 
 
@@ -634,8 +633,9 @@ async def _run_source(name: str, query: str, limit: int) -> tuple[SourceOutcome,
     exception would discard the three that worked.
     """
     started = time.monotonic()
+    timeout = OZON_SOURCE_TIMEOUT_S if name == "ozon" else SOURCE_TIMEOUT_S
     try:
-        offers = await asyncio.wait_for(_SEARCH_IMPLS[name](query, limit), timeout=SOURCE_TIMEOUT_S)
+        offers = await asyncio.wait_for(_SEARCH_IMPLS[name](query, limit), timeout=timeout)
         # R-COMPARE-PRICE-CONTEXT: when compare received the answer; the payload's own clock is not used.
         observed_at = datetime.datetime.now(datetime.UTC).isoformat().replace("+00:00", "Z")
     except TimeoutError:
@@ -643,7 +643,7 @@ async def _run_source(name: str, query: str, limit: int) -> tuple[SourceOutcome,
             SourceOutcome(
                 source=name,
                 status="timeout",
-                detail=f"no response within {SOURCE_TIMEOUT_S:.0f}s",
+                detail=f"no response within {timeout:.0f}s",
                 error_code=ErrorCode.TIMEOUT.value,
                 retryable=True,
                 elapsed_ms=round((time.monotonic() - started) * 1000),
@@ -1069,6 +1069,7 @@ async def compare_sources(ctx: Context | None = None) -> dict[str, Any]:
             ),
         },
         "source_timeout_s": SOURCE_TIMEOUT_S,
+        "ozon_source_timeout_s": OZON_SOURCE_TIMEOUT_S,
         "server_version": SERVER_VERSION,
         "server_started_at": SERVER_STARTED_AT,
         "process_id": os.getpid(),
